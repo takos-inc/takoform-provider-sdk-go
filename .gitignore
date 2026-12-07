@@ -1,0 +1,23 @@
+# Binaries & build artifacts
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.*
+
+# Local OpenTofu / Terraform state
+.terraform/
+.terraform.lock.hcl
+terraform.tfstate
+terraform.tfstate.*
+*.tfplan
+
+# Local environment / IDE files
+.env
+.env.*
+.DS_Store
+.idea/
+.vscode/
