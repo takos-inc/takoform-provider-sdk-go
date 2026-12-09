@@ -3,6 +3,8 @@ package tfprovider
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,6 +16,14 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/takos-inc/takoform-provider-sdk-go/hostv1"
+)
+
+const (
+	defaultOperationTimeout     = 5 * time.Minute
+	maxOperationWait            = 10 * time.Minute
+	maxTransientPollErrors      = 5
+	defaultUncertainReplayDelay = 25 * time.Millisecond
+	maxUncertainReplayDelay     = 10 * time.Second
 )
 
 func (d *providerData) findAttemptedCreate(ctx context.Context, reference string) (*hostv1.Operation, error) {
@@ -40,31 +50,124 @@ func (d *providerData) findAttemptedCreate(ctx context.Context, reference string
 	return found, nil
 }
 
-func (d *providerData) replayUncertainCreate(ctx context.Context, intent hostv1.CreateResourceRequest, cause error) (hostv1.Operation, error) {
-	const (
-		defaultReplayDelay = 25 * time.Millisecond
-		maxReplayDelay     = 10 * time.Second
+func isTLSOrCertError(err error) bool {
+	var (
+		unknownAuth x509.UnknownAuthorityError
+		hostErr     x509.HostnameError
+		certInvalid x509.CertificateInvalidError
+		sysRoots    x509.SystemRootsError
+		recordHdr   tls.RecordHeaderError
+		alertErr    tls.AlertError
 	)
-	delay := defaultReplayDelay
+	return errors.As(err, &unknownAuth) || errors.As(err, &hostErr) ||
+		errors.As(err, &certInvalid) || errors.As(err, &sysRoots) ||
+		errors.As(err, &recordHdr) || errors.As(err, &alertErr)
+}
+
+// isUncertainMutationError reports whether an idempotent mutation failure leaves
+// the Host outcome uncertain and warrants a bounded replay with the exact same
+// Idempotency-Key (and Expected-Generation, where applicable).
+func isUncertainMutationError(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if hostv1.IsRetriesExhausted(err) {
+		return false
+	}
+	var problem *hostv1.ProblemError
+	if errors.As(err, &problem) {
+		return problem.StatusCode >= 500 && problem.StatusCode <= 599
+	}
+	if hostv1.IsTransportError(err) {
+		return !isTLSOrCertError(err)
+	}
+	return false
+}
+
+func waitBeforeUncertainReplay(ctx context.Context, cause error) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	delay := defaultUncertainReplayDelay
 	var problem *hostv1.ProblemError
 	if errors.As(cause, &problem) && problem.HasRetryAfter {
-		if problem.RetryAfter > maxReplayDelay {
-			return hostv1.Operation{}, cause
+		if problem.RetryAfter > maxUncertainReplayDelay {
+			return false, cause
 		}
-		delay = problem.RetryAfter
+		delay = max(0, problem.RetryAfter)
 	}
 	if delay > 0 {
 		timer := time.NewTimer(delay)
+		defer timer.Stop()
 		select {
 		case <-ctx.Done():
-			timer.Stop()
-			return hostv1.Operation{}, ctx.Err()
+			return false, ctx.Err()
 		case <-timer.C:
 		}
-	} else if err := ctx.Err(); err != nil {
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (d *providerData) replayUncertainCreate(ctx context.Context, intent hostv1.CreateResourceRequest, cause error) (hostv1.Operation, error) {
+	if hostv1.IsRetriesExhausted(cause) || isTLSOrCertError(cause) {
+		return hostv1.Operation{}, cause
+	}
+	if ok, err := waitBeforeUncertainReplay(ctx, cause); !ok {
 		return hostv1.Operation{}, err
 	}
 	return d.client.CreateResource(ctx, intent)
+}
+
+func (d *providerData) replayUncertainUpdate(ctx context.Context, uid string, req hostv1.UpdateResourceRequest, cause error) (*hostv1.Operation, bool, error) {
+	if ok, err := waitBeforeUncertainReplay(ctx, cause); !ok {
+		return nil, false, err
+	}
+	return d.client.UpdateResource(ctx, uid, req)
+}
+
+func (d *providerData) replayUncertainUpdateBilling(ctx context.Context, uid string, req hostv1.UpdateResourceBillingRequest, cause error) (hostv1.Resource, error) {
+	if ok, err := waitBeforeUncertainReplay(ctx, cause); !ok {
+		return hostv1.Resource{}, err
+	}
+	return d.client.UpdateResourceBilling(ctx, uid, req)
+}
+
+func (d *providerData) replayUncertainDelete(ctx context.Context, uid string, req hostv1.DeleteResourceRequest, cause error) (hostv1.Operation, error) {
+	if ok, err := waitBeforeUncertainReplay(ctx, cause); !ok {
+		return hostv1.Operation{}, err
+	}
+	return d.client.DeleteResource(ctx, uid, req)
+}
+
+func isDeleteAlreadyDeleted(err error, replayed bool) bool {
+	if hostv1.IsNotFound(err) {
+		return true
+	}
+	var problem *hostv1.ProblemError
+	if !errors.As(err, &problem) {
+		return false
+	}
+	if problem.StatusCode == http.StatusGone {
+		return true
+	}
+	if replayed && problem.StatusCode == http.StatusNotFound &&
+		(problem.Type == "" || problem.Type == "about:blank" || problem.Type == hostv1.ProblemNotFound) {
+		return true
+	}
+	return false
+}
+
+func operationTimeout(discovery hostv1.Discovery) time.Duration {
+	if seconds := discovery.Limits.OperationTimeoutSeconds; seconds > 0 {
+		return time.Duration(min(seconds, int64(maxOperationWait/time.Second))) * time.Second
+	}
+	return defaultOperationTimeout
 }
 
 func isTransientOperationPollError(ctx context.Context, err error) (retryAfter time.Duration, rateOrUnavailable bool, transient bool) {
@@ -88,15 +191,7 @@ func isTransientOperationPollError(ctx context.Context, err error) (retryAfter t
 }
 
 func (d *providerData) waitForOperation(ctx context.Context, initial hostv1.Operation) (hostv1.Operation, error) {
-	const (
-		maxWait                = 10 * time.Minute
-		maxTransientPollErrors = 5
-	)
-	timeout := 2 * time.Minute
-	if seconds := d.discovery.Limits.OperationTimeoutSeconds; seconds > 0 {
-		timeout = time.Duration(min(seconds, int64(maxWait/time.Second))) * time.Second
-	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := context.WithTimeout(ctx, operationTimeout(d.discovery))
 	defer cancel()
 
 	op := initial
@@ -141,6 +236,42 @@ func (d *providerData) waitForOperation(ctx context.Context, initial hostv1.Oper
 	return op, nil
 }
 
+func (d *providerData) updateResourceBilling(ctx context.Context, uid string, req hostv1.UpdateResourceBillingRequest) (hostv1.Resource, error) {
+	if req.IdempotencyKey == "" {
+		req.IdempotencyKey = "tf-v1-billing-" + rand.Text()
+	}
+	record, err := d.client.UpdateResourceBilling(ctx, uid, req)
+	if err != nil && isUncertainMutationError(ctx, err) {
+		record, err = d.replayUncertainUpdateBilling(ctx, uid, req, err)
+	}
+	return record, err
+}
+
+func (d *providerData) deleteResource(ctx context.Context, uid string, generation int64) (hostv1.Operation, bool, error) {
+	req := hostv1.DeleteResourceRequest{
+		ExpectedGeneration: generation,
+		IdempotencyKey:     "tf-v1-delete-" + rand.Text(),
+	}
+	op, err := d.client.DeleteResource(ctx, uid, req)
+	if err == nil {
+		return op, false, nil
+	}
+	if isDeleteAlreadyDeleted(err, false) {
+		return hostv1.Operation{}, true, nil
+	}
+	if isUncertainMutationError(ctx, err) {
+		replayOp, replayErr := d.replayUncertainDelete(ctx, uid, req, err)
+		if replayErr == nil {
+			return replayOp, false, nil
+		}
+		if isDeleteAlreadyDeleted(replayErr, true) {
+			return hostv1.Operation{}, true, nil
+		}
+		return hostv1.Operation{}, false, replayErr
+	}
+	return hostv1.Operation{}, false, err
+}
+
 func (d *providerData) updateSpec(ctx context.Context, uid string, generation int64, spec map[string]any, inputs *map[string]string, force bool) (hostv1.Resource, *hostv1.Operation, error) {
 	request := hostv1.UpdateResourceRequest{
 		ExpectedGeneration: generation,
@@ -152,6 +283,9 @@ func (d *providerData) updateSpec(ctx context.Context, uid string, generation in
 		request.Force = &force
 	}
 	op, changed, err := d.client.UpdateResource(ctx, uid, request)
+	if err != nil && isUncertainMutationError(ctx, err) {
+		op, changed, err = d.replayUncertainUpdate(ctx, uid, request, err)
+	}
 	if err != nil {
 		return hostv1.Resource{}, nil, err
 	}

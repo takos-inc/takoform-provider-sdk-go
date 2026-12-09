@@ -8,6 +8,7 @@ import (
 	"mime"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -131,6 +132,10 @@ func IsAllowanceExhausted(err error) bool     { return IsProblem(err, ProblemAll
 func IsAllowanceStateConflict(err error) bool { return IsProblem(err, ProblemAllowanceStateConflict) }
 
 func retryAfter(value string, now time.Time) (time.Duration, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0, false
+	}
 	if delay, err := strconv.ParseUint(value, 10, 64); err == nil {
 		if delay > uint64(math.MaxInt64/int64(time.Second)) {
 			return time.Duration(math.MaxInt64), true

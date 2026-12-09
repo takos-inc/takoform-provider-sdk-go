@@ -2,7 +2,6 @@ package tfprovider
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"maps"
@@ -734,14 +733,13 @@ func (r *genericResource) Update(ctx context.Context, req resource.UpdateRequest
 		var record hostv1.Resource
 		if desired != oldBilling {
 			billing := hostv1.UpdateResourceBillingRequest{
-				IdempotencyKey:     "tf-v1-billing-" + rand.Text(),
 				ExpectedGeneration: generation,
 				AllowanceID:        settlement.AllowanceID,
 			}
 			if desired.id != oldBilling.id || desired.revision != oldBilling.revision || settlement.AllowanceID == nil {
 				billing.Offering = &settlement.Offering
 			}
-			record, err = r.data.client.UpdateResourceBilling(ctx, uid, billing)
+			record, err = r.data.updateResourceBilling(ctx, uid, billing)
 		} else if !applySpec {
 			record, err = r.data.client.GetResource(ctx, uid, false)
 		}
@@ -815,11 +813,8 @@ func (r *genericResource) Delete(ctx context.Context, req resource.DeleteRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	op, err := r.data.client.DeleteResource(ctx, uid, hostv1.DeleteResourceRequest{
-		ExpectedGeneration: generation,
-		IdempotencyKey:     "tf-v1-delete-" + rand.Text(),
-	})
-	if hostv1.IsNotFound(err) {
+	op, alreadyDeleted, err := r.data.deleteResource(ctx, uid, generation)
+	if alreadyDeleted {
 		resp.State.RemoveResource(ctx)
 		return
 	}
@@ -830,7 +825,7 @@ func (r *genericResource) Delete(ctx context.Context, req resource.DeleteRequest
 	op, err = r.data.waitForOperation(ctx, op)
 	if err != nil {
 		record, readErr := r.data.client.GetResource(ctx, uid, false)
-		if hostv1.IsNotFound(readErr) {
+		if isDeleteAlreadyDeleted(readErr, false) {
 			resp.State.RemoveResource(ctx)
 			return
 		}

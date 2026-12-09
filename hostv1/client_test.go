@@ -1043,8 +1043,9 @@ func TestBoundedRetryAfterOnGETAndIdempotent429Mutation(t *testing.T) {
 		}
 	})
 
-	t.Run("mutation retries 429 reusing exact Idempotency-Key but does not retry 503", func(t *testing.T) {
+	t.Run("idempotent mutations retry 429 and 503 reusing exact Idempotency-Key and Expected-Generation", func(t *testing.T) {
 		var keys []string
+		var bodies []string
 		var postAttempts int
 		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			if r.URL.Path == hostv1.DiscoveryPath {
@@ -1052,6 +1053,11 @@ func TestBoundedRetryAfterOnGETAndIdempotent429Mutation(t *testing.T) {
 			}
 			postAttempts++
 			keys = append(keys, r.Header.Get("Idempotency-Key"))
+			b, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Fatalf("read body on attempt %d: %v", postAttempts, err)
+			}
+			bodies = append(bodies, string(b))
 			if postAttempts == 1 {
 				out := resp(429, problem(hostv1.ProblemRateLimited, 429, ""))
 				out.Header.Set("Content-Type", "application/problem+json")
@@ -1060,7 +1066,7 @@ func TestBoundedRetryAfterOnGETAndIdempotent429Mutation(t *testing.T) {
 			}
 			return resp(202, operation("create", 1, "pending", false, "none", "")), nil
 		})
-		c := hostv1.New(origin, token, &http.Client{Transport: rt}, hostv1.Options{MaxRetries: 2})
+		c := hostv1.New(origin, token, &http.Client{Transport: rt}, hostv1.Options{MaxRetries: 2, InitialBackoff: time.Millisecond})
 		if _, err := c.Discover(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -1073,25 +1079,38 @@ func TestBoundedRetryAfterOnGETAndIdempotent429Mutation(t *testing.T) {
 		if len(keys) != 2 || keys[0] != key || keys[1] != key {
 			t.Fatalf("429 retry keys = %v, want exact reuse of %q", keys, key)
 		}
+		if len(bodies) != 2 || bodies[0] == "" || bodies[0] != bodies[1] {
+			t.Fatalf("429 retry bodies = %v, want identical non-empty body on retry", bodies)
+		}
 
-		// 503 on mutation must NOT be retried inside hostv1.Client.
+		// 503 on idempotent DeleteResource retries reusing exact Idempotency-Key and Expected-Generation.
 		var delAttempts int
+		var delKeys, delGens []string
 		rt503 := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			if r.URL.Path == hostv1.DiscoveryPath {
 				return resp(200, discovery), nil
 			}
 			delAttempts++
-			out := resp(503, problem(hostv1.ProblemTemporarilyUnavailable, 503, ""))
-			out.Header.Set("Content-Type", "application/problem+json")
-			out.Header.Set("Retry-After", "0")
-			return out, nil
+			delKeys = append(delKeys, r.Header.Get("Idempotency-Key"))
+			delGens = append(delGens, r.Header.Get("Expected-Generation"))
+			if delAttempts <= 2 {
+				out := resp(503, problem(hostv1.ProblemTemporarilyUnavailable, 503, ""))
+				out.Header.Set("Content-Type", "application/problem+json")
+				out.Header.Set("Retry-After", "0")
+				return out, nil
+			}
+			return resp(200, operation("delete", 2, "succeeded", false, "complete", "")), nil
 		})
-		c503 := hostv1.New(origin, token, &http.Client{Transport: rt503}, hostv1.Options{MaxRetries: 3})
+		c503 := hostv1.New(origin, token, &http.Client{Transport: rt503}, hostv1.Options{MaxRetries: 3, InitialBackoff: time.Millisecond})
 		if _, err := c503.Discover(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := c503.DeleteResource(t.Context(), "res-1", hostv1.DeleteResourceRequest{IdempotencyKey: key, ExpectedGeneration: 1}); !hostv1.IsTemporarilyUnavailable(err) || delAttempts != 1 {
-			t.Fatalf("503 delete must not retry: err=%v attempts=%d", err, delAttempts)
+		delOp, err := c503.DeleteResource(t.Context(), "res-1", hostv1.DeleteResourceRequest{IdempotencyKey: key, ExpectedGeneration: 1})
+		if err != nil || delOp.Status != "succeeded" || delAttempts != 3 {
+			t.Fatalf("503 delete retry: op=%+v err=%v attempts=%d", delOp, err, delAttempts)
+		}
+		if !reflect.DeepEqual(delKeys, []string{key, key, key}) || !reflect.DeepEqual(delGens, []string{"1", "1", "1"}) {
+			t.Fatalf("503 delete headers: keys=%v gens=%v", delKeys, delGens)
 		}
 	})
 

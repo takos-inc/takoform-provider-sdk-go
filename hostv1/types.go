@@ -16,12 +16,20 @@ type Options struct {
 	// TokenSource, when set, is called before each authenticated request to obtain
 	// the current Bearer token (for example, re-reading a rotated token file).
 	TokenSource func() (string, error)
-	// MaxRetries enables bounded retries for 429/503 on idempotent GETs and 429 on
-	// idempotency-keyed mutations (reusing the exact Idempotency-Key). Zero disables retries.
+	// MaxRetries enables bounded retries for reads (GET/HEAD) and idempotency-keyed
+	// mutations on HTTP 429/502/503/504 and retryable transport errors (reusing the
+	// exact Idempotency-Key and Expected-Generation). Zero disables retries. Use
+	// DefaultMaxRetries (5) for standard retry behavior.
 	MaxRetries int
 	// MaxRetryAfter caps the longest Retry-After delay the client will wait before retrying.
 	// Defaults to 30s when MaxRetries > 0.
 	MaxRetryAfter time.Duration
+	// InitialBackoff sets the initial exponential backoff ceiling before full jitter
+	// when no Retry-After header is present. Defaults to 250ms when MaxRetries > 0.
+	InitialBackoff time.Duration
+	// MaxBackoff caps the exponential backoff ceiling before full jitter when no
+	// Retry-After header is present. Defaults to 8s when MaxRetries > 0.
+	MaxBackoff time.Duration
 }
 
 type Discovery struct {

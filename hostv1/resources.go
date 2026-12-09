@@ -55,6 +55,18 @@ func IsTransportError(err error) bool {
 	return errors.As(err, &te)
 }
 
+type retriesExhaustedError struct{ cause error }
+
+func (e *retriesExhaustedError) Error() string { return e.cause.Error() }
+func (e *retriesExhaustedError) Unwrap() error { return e.cause }
+
+// IsRetriesExhausted reports whether the client already exhausted its
+// configured MaxRetries budget before returning err.
+func IsRetriesExhausted(err error) bool {
+	var exhausted *retriesExhaustedError
+	return errors.As(err, &exhausted)
+}
+
 var errAmbiguousCreateTransport = errors.New("takoform v1: ambiguous create transport failure")
 
 type ambiguousCreateTransportError struct{ cause error }

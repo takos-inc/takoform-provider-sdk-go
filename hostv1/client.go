@@ -3,16 +3,21 @@ package hostv1
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
+	randv2 "math/rand/v2"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -20,9 +25,14 @@ import (
 )
 
 const (
+	// DefaultMaxRetries is the recommended retry count for Takoform v1 reads
+	// and idempotency-keyed mutations.
+	DefaultMaxRetries = 5
+
 	maxResponseBytes      = 8 << 20
 	defaultMaxRetryAfter  = 30 * time.Second
-	defaultInitialBackoff = 50 * time.Millisecond
+	defaultInitialBackoff = 250 * time.Millisecond
+	defaultMaxBackoff     = 8 * time.Second
 )
 
 var (
@@ -30,8 +40,11 @@ var (
 	ErrDiscoveryRootMismatch = errors.New("takoform v1: discovered API root differs from the configured root")
 )
 
-// Client negotiates one Host's API root and is safe for concurrent use. Each
-// mutation is sent once, with its caller-supplied idempotency key where required.
+// Client negotiates one Host's API root and is safe for concurrent use. When
+// Options.MaxRetries > 0, reads (GET/HEAD) and idempotency-keyed mutations are
+// retried on HTTP 429/502/503/504 and retryable transport errors reusing the
+// exact Idempotency-Key and Expected-Generation. Mutations without an
+// Idempotency-Key are never retried.
 type Client struct {
 	endpoint   string
 	token      string
@@ -97,7 +110,11 @@ func (c *Client) discover(ctx context.Context, expectedRoot string) (Discovery, 
 		return Discovery{}, err
 	}
 	if r.status != http.StatusOK {
-		return Discovery{}, r.problem()
+		err := error(r.problem())
+		if r.retriesExhausted {
+			err = &retriesExhaustedError{cause: err}
+		}
+		return Discovery{}, err
 	}
 	var d Discovery
 	if err := r.decode(&d); err != nil {
@@ -159,10 +176,11 @@ type request struct {
 }
 
 type response struct {
-	status int
-	header http.Header
-	body   []byte
-	target *url.URL
+	status           int
+	header           http.Header
+	body             []byte
+	target           *url.URL
+	retriesExhausted bool
 }
 
 func (r response) decode(out any) error {
@@ -185,7 +203,7 @@ func (c *Client) api(ctx context.Context, req request, out any, statuses ...int)
 		return response{}, ErrDiscoveryRequired
 	}
 
-	req.mutation = req.method != http.MethodGet
+	req.mutation = !isReadMethod(req.method)
 	if req.mutation && req.access != public && !req.idempotencyOptional && !idempotencyPattern.MatchString(req.key) {
 		return response{}, errors.New("takoform v1: invalid Idempotency-Key")
 	}
@@ -224,7 +242,11 @@ func (c *Client) api(ctx context.Context, req request, out any, statuses ...int)
 		return response{}, err
 	}
 	if !slices.Contains(statuses, r.status) {
-		return response{}, r.problem()
+		err := error(r.problem())
+		if r.retriesExhausted {
+			err = &retriesExhaustedError{cause: err}
+		}
+		return response{}, err
 	}
 	if r.status == http.StatusNoContent && len(r.body) != 0 {
 		return response{}, errors.New("takoform v1: unexpected body on HTTP 204")
@@ -252,39 +274,178 @@ func (c *Client) resolveBearerToken() (string, error) {
 	return token, nil
 }
 
-func (c *Client) shouldRetry(req request, status, attempt int) bool {
-	if c.options.MaxRetries <= 0 || attempt >= c.options.MaxRetries {
+func isReadMethod(method string) bool {
+	return method == http.MethodGet || method == http.MethodHead
+}
+
+func isRetryableRequest(req request) bool {
+	if isReadMethod(req.method) {
+		return true
+	}
+	// STRICT RED LINE: never retry mutations without a valid Idempotency-Key.
+	return req.key != "" && idempotencyPattern.MatchString(req.key)
+}
+
+func isRetryableStatus(status int) bool {
+	switch status {
+	case http.StatusTooManyRequests, // 429
+		http.StatusBadGateway,         // 502
+		http.StatusServiceUnavailable, // 503
+		http.StatusGatewayTimeout:     // 504
+		return true
+	default:
 		return false
 	}
-	if !req.mutation {
-		return status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable
+}
+
+func isTLSOrCertError(err error) bool {
+	var (
+		unknownAuth x509.UnknownAuthorityError
+		hostErr     x509.HostnameError
+		certInvalid x509.CertificateInvalidError
+		sysRoots    x509.SystemRootsError
+		recordHdr   tls.RecordHeaderError
+		alertErr    tls.AlertError
+	)
+	return errors.As(err, &unknownAuth) || errors.As(err, &hostErr) ||
+		errors.As(err, &certInvalid) || errors.As(err, &sysRoots) ||
+		errors.As(err, &recordHdr) || errors.As(err, &alertErr)
+}
+
+func isRetryableTransportError(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
 	}
-	return status == http.StatusTooManyRequests && req.key != ""
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if !IsTransportError(err) || isTLSOrCertError(err) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ETIMEDOUT) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		if netErr.Timeout() {
+			return true
+		}
+		if tempErr, ok := any(netErr).(interface{ Temporary() bool }); ok && tempErr.Temporary() {
+			return true
+		}
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		if opErr.Timeout() || opErr.Temporary() {
+			return true
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	for _, substr := range []string{
+		"connection reset",
+		"broken pipe",
+		"unexpected eof",
+		"server closed idle connection",
+		"use of closed network connection",
+		"http2: client connection lost",
+		"http2: server sent goaway",
+		"stream error:",
+	} {
+		if strings.Contains(msg, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Client) maxRetryAfter() time.Duration {
+	if c.options.MaxRetryAfter > 0 {
+		return c.options.MaxRetryAfter
+	}
+	return defaultMaxRetryAfter
+}
+
+func (c *Client) backoffCeiling(attempt int) time.Duration {
+	base := c.options.InitialBackoff
+	if base <= 0 {
+		base = defaultInitialBackoff
+	}
+	maxCap := c.options.MaxBackoff
+	if maxCap <= 0 {
+		maxCap = defaultMaxBackoff
+	}
+	if maxRetryAfter := c.maxRetryAfter(); maxCap > maxRetryAfter {
+		maxCap = maxRetryAfter
+	}
+	if maxCap <= 0 {
+		return 0
+	}
+	capDelay := base
+	shift := min(max(attempt, 0), 6)
+	for range shift {
+		if capDelay >= maxCap/2 {
+			capDelay = maxCap
+			break
+		}
+		capDelay *= 2
+	}
+	if capDelay > maxCap {
+		capDelay = maxCap
+	}
+	return capDelay
+}
+
+func (c *Client) backoffDelay(attempt int) time.Duration {
+	capDelay := c.backoffCeiling(attempt)
+	if capDelay <= 0 {
+		return 0
+	}
+	// Full jitter: uniform in [0, capDelay].
+	return time.Duration(randv2.Int64N(int64(capDelay) + 1))
 }
 
 func (c *Client) retryDelay(problem *ProblemError, attempt int) (time.Duration, bool) {
 	if problem == nil {
 		return 0, false
 	}
-	maxDelay := c.options.MaxRetryAfter
-	if maxDelay <= 0 {
-		maxDelay = defaultMaxRetryAfter
-	}
+	maxDelay := c.maxRetryAfter()
 	if problem.HasRetryAfter {
 		if problem.RetryAfter > maxDelay {
 			return 0, false
 		}
-		return problem.RetryAfter, true
+		return max(0, problem.RetryAfter), true
 	}
-	delay := defaultInitialBackoff << min(attempt, 6)
-	if delay > maxDelay {
-		delay = maxDelay
+	return c.backoffDelay(attempt), true
+}
+
+func sleepWithContext(ctx context.Context, delay time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return delay, true
+	if delay <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return ctx.Err()
+	}
 }
 
 func (c *Client) doWithRetry(ctx context.Context, req request, target string, needAuth bool) (response, error) {
 	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return response{}, err
+		}
 		if needAuth {
 			token, err := c.resolveBearerToken()
 			if err != nil {
@@ -296,26 +457,32 @@ func (c *Client) doWithRetry(ctx context.Context, req request, target string, ne
 		}
 		r, err := c.do(ctx, req, target)
 		if err != nil {
-			return response{}, err
-		}
-		if !c.shouldRetry(req, r.status, attempt) {
-			return r, nil
-		}
-		delay, ok := c.retryDelay(r.problem(), attempt)
-		if !ok {
-			return r, nil
-		}
-		if delay > 0 {
-			timer := time.NewTimer(delay)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return response{}, ctx.Err()
-			case <-timer.C:
+			if c.options.MaxRetries > 0 && isRetryableRequest(req) && isRetryableTransportError(ctx, err) {
+				if attempt >= c.options.MaxRetries {
+					return response{}, &retriesExhaustedError{cause: err}
+				}
+				if waitErr := sleepWithContext(ctx, c.backoffDelay(attempt)); waitErr != nil {
+					return response{}, waitErr
+				}
+				continue
 			}
-		} else if err := ctx.Err(); err != nil {
 			return response{}, err
 		}
+		if c.options.MaxRetries > 0 && isRetryableRequest(req) && isRetryableStatus(r.status) {
+			if attempt >= c.options.MaxRetries {
+				r.retriesExhausted = true
+				return r, nil
+			}
+			delay, ok := c.retryDelay(r.problem(), attempt)
+			if !ok {
+				return r, nil
+			}
+			if waitErr := sleepWithContext(ctx, delay); waitErr != nil {
+				return response{}, waitErr
+			}
+			continue
+		}
+		return r, nil
 	}
 }
 

@@ -37,7 +37,7 @@ const (
 	schemaVersion int64 = 1
 
 	defaultResourceAPITimeout        = 12 * time.Minute
-	discoveryTimeout                 = 15 * time.Second
+	discoveryTimeout                 = 30 * time.Second
 	resourceAPIResponseHeaderTimeout = 30 * time.Second
 )
 
@@ -284,7 +284,7 @@ func (p *sdkProvider) Configure(ctx context.Context, req provider.ConfigureReque
 	client := hostv1.New(endpoint, staticToken, p.httpClient, hostv1.Options{
 		AllowInsecureLoopback: allowLoopback,
 		TokenSource:           tokenSource,
-		MaxRetries:            3,
+		MaxRetries:            hostv1.DefaultMaxRetries,
 	})
 	discoveryCtx, cancel := context.WithTimeout(ctx, discoveryTimeout)
 	defer cancel()

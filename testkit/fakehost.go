@@ -839,8 +839,14 @@ func (h *FakeHost) handleUpdateResource(w http.ResponseWriter, r *http.Request, 
 	defer h.mu.Unlock()
 
 	idemSlot := "PUT:/resources/" + uid + ":" + idemKey
+	fingerprint := expGenHeader + ":" + string(body)
+	res, ok := h.resources[uid]
+	if !ok {
+		writeProblem(w, http.StatusNotFound, hostv1.ProblemNotFound, "Not Found", "Resource not found")
+		return
+	}
 	if prev, exists := h.idempotency[idemSlot]; exists {
-		if prev.fingerprint != string(body) {
+		if prev.fingerprint != fingerprint {
 			writeProblem(w, http.StatusConflict, hostv1.ProblemIdempotencyConflict, "Idempotency Conflict", "Idempotency-Key reused with different payload")
 			return
 		}
@@ -851,12 +857,6 @@ func (h *FakeHost) handleUpdateResource(w http.ResponseWriter, r *http.Request, 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(prev.status)
 		_, _ = w.Write(prev.body)
-		return
-	}
-
-	res, ok := h.resources[uid]
-	if !ok {
-		writeProblem(w, http.StatusNotFound, hostv1.ProblemNotFound, "Not Found", "Resource not found")
 		return
 	}
 	if res.Generation != expGen {
@@ -878,7 +878,7 @@ func (h *FakeHost) handleUpdateResource(w http.ResponseWriter, r *http.Request, 
 	newSpecBytes, _ := strictjson.Marshal(req.Spec)
 	specEqual := bytes.Equal(oldSpecBytes, newSpecBytes)
 	if specEqual && req.PrivateInputs == nil && !force {
-		h.idempotency[idemSlot] = idempotencyEntry{fingerprint: string(body), status: http.StatusNoContent}
+		h.idempotency[idemSlot] = idempotencyEntry{fingerprint: fingerprint, status: http.StatusNoContent}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -982,14 +982,20 @@ func (h *FakeHost) handleUpdateResource(w http.ResponseWriter, r *http.Request, 
 	h.resources[uid] = res
 
 	encoded, _ := strictjson.Marshal(op)
-	h.idempotency[idemSlot] = idempotencyEntry{fingerprint: string(body), status: status, body: encoded}
+	h.idempotency[idemSlot] = idempotencyEntry{fingerprint: fingerprint, status: status, body: encoded}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_, _ = w.Write(encoded)
 }
 
 func (h *FakeHost) handleUpdateBilling(w http.ResponseWriter, r *http.Request, uid string, body []byte) {
-	expGen, err := strconv.ParseInt(r.Header.Get("Expected-Generation"), 10, 64)
+	idemKey := r.Header.Get("Idempotency-Key")
+	if idemKey == "" {
+		writeProblem(w, http.StatusBadRequest, hostv1.ProblemInvalidRequest, "Missing Idempotency-Key", "Idempotency-Key header is required")
+		return
+	}
+	expGenHeader := r.Header.Get("Expected-Generation")
+	expGen, err := strconv.ParseInt(expGenHeader, 10, 64)
 	if err != nil || expGen < 1 {
 		writeProblem(w, http.StatusBadRequest, hostv1.ProblemInvalidRequest, "Invalid Expected-Generation", "Expected-Generation header is required")
 		return
@@ -1013,6 +1019,16 @@ func (h *FakeHost) handleUpdateBilling(w http.ResponseWriter, r *http.Request, u
 	res, ok := h.resources[uid]
 	if !ok {
 		writeProblem(w, http.StatusNotFound, hostv1.ProblemNotFound, "Not Found", "Resource not found")
+		return
+	}
+	idemSlot := "POST:/resources/" + uid + "/billing:" + idemKey
+	fingerprint := expGenHeader + ":" + string(body)
+	if prev, exists := h.idempotency[idemSlot]; exists {
+		if prev.fingerprint != fingerprint {
+			writeProblem(w, http.StatusConflict, hostv1.ProblemIdempotencyConflict, "Idempotency Conflict", "Idempotency-Key reused with different payload")
+			return
+		}
+		writeJSON(w, http.StatusOK, cloneResource(res))
 		return
 	}
 	if res.Generation != expGen {
@@ -1054,17 +1070,36 @@ func (h *FakeHost) handleUpdateBilling(w http.ResponseWriter, r *http.Request, u
 		ExitGraceSeconds: offering.ExitGraceSeconds,
 	}
 	h.resources[uid] = res
+	h.idempotency[idemSlot] = idempotencyEntry{fingerprint: fingerprint, status: http.StatusOK}
 	writeJSON(w, http.StatusOK, cloneResource(res))
 }
 
 func (h *FakeHost) handleDeleteResource(w http.ResponseWriter, r *http.Request, uid string) {
-	expGen, err := strconv.ParseInt(r.Header.Get("Expected-Generation"), 10, 64)
+	idemKey := r.Header.Get("Idempotency-Key")
+	if idemKey == "" {
+		writeProblem(w, http.StatusBadRequest, hostv1.ProblemInvalidRequest, "Missing Idempotency-Key", "Idempotency-Key header is required")
+		return
+	}
+	expGenHeader := r.Header.Get("Expected-Generation")
+	expGen, err := strconv.ParseInt(expGenHeader, 10, 64)
 	if err != nil || expGen < 1 {
 		writeProblem(w, http.StatusBadRequest, hostv1.ProblemInvalidRequest, "Invalid Expected-Generation", "Expected-Generation header is required")
 		return
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+
+	idemSlot := "DELETE:/resources/" + uid + ":" + idemKey
+	if prev, exists := h.idempotency[idemSlot]; exists {
+		if prev.fingerprint != expGenHeader {
+			writeProblem(w, http.StatusConflict, hostv1.ProblemIdempotencyConflict, "Idempotency Conflict", "Idempotency-Key reused with different Expected-Generation")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(prev.status)
+		_, _ = w.Write(prev.body)
+		return
+	}
 
 	res, ok := h.resources[uid]
 	if !ok {
@@ -1094,7 +1129,11 @@ func (h *FakeHost) handleDeleteResource(w http.ResponseWriter, r *http.Request, 
 	delete(h.resources, uid)
 	h.operations[opID] = &pendingOp{op: op}
 	h.opOrder = append(h.opOrder, opID)
-	writeJSON(w, http.StatusOK, op)
+	encoded, _ := strictjson.Marshal(op)
+	h.idempotency[idemSlot] = idempotencyEntry{fingerprint: expGenHeader, status: http.StatusOK, body: encoded}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(encoded)
 }
 
 func (h *FakeHost) handleListOperations(w http.ResponseWriter, r *http.Request) {
