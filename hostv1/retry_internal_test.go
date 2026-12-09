@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"syscall"
 	"testing"
@@ -59,6 +60,29 @@ func TestDefaultRetryConstantsAndFullJitterBackoff(t *testing.T) {
 	if len(seen) < 2 {
 		t.Fatalf("expected full jitter to vary across samples, got %v", seen)
 	}
+
+	// Verify MaxRetryAfter getter defaults to 30s and respects explicit override.
+	if got := c.MaxRetryAfter(); got != 30*time.Second {
+		t.Fatalf("default MaxRetryAfter() = %v, want 30s", got)
+	}
+	cCustom := New("https://host.example", "tok", nil, Options{MaxRetries: DefaultMaxRetries, MaxRetryAfter: 5 * time.Second})
+	if got := cCustom.MaxRetryAfter(); got != 5*time.Second {
+		t.Fatalf("custom MaxRetryAfter() = %v, want 5s", got)
+	}
+
+	// Verify backoffDelay guards against int64 overflow when capDelay == math.MaxInt64.
+	cMax := New("https://host.example", "tok", nil, Options{
+		MaxRetries:     DefaultMaxRetries,
+		InitialBackoff: time.Duration(math.MaxInt64),
+		MaxBackoff:     time.Duration(math.MaxInt64),
+		MaxRetryAfter:  time.Duration(math.MaxInt64),
+	})
+	if got := cMax.backoffCeiling(0); got != time.Duration(math.MaxInt64) {
+		t.Fatalf("backoffCeiling(max) = %v, want MaxInt64", got)
+	}
+	if d := cMax.backoffDelay(0); d < 0 {
+		t.Fatalf("backoffDelay(max) = %v, want non-negative without overflow", d)
+	}
 }
 
 func TestHEADReadRetriesOn502_503_504_429AndTransportError(t *testing.T) {
@@ -99,34 +123,47 @@ func TestTransportErrorRetryClassification(t *testing.T) {
 		return &transportError{cause: err}
 	}
 
-	if !isRetryableTransportError(ctx, wrap(io.EOF)) {
+	if !IsRetryableTransportError(ctx, wrap(io.EOF)) {
 		t.Error("io.EOF should be retryable")
 	}
-	if !isRetryableTransportError(ctx, wrap(io.ErrUnexpectedEOF)) {
+	if !IsRetryableTransportError(ctx, wrap(io.ErrUnexpectedEOF)) {
 		t.Error("io.ErrUnexpectedEOF should be retryable")
 	}
-	if !isRetryableTransportError(ctx, wrap(syscall.ECONNRESET)) {
+	if !IsRetryableTransportError(ctx, wrap(syscall.ECONNRESET)) {
 		t.Error("ECONNRESET should be retryable")
 	}
-	if !isRetryableTransportError(ctx, wrap(errors.New("http2: server sent GOAWAY"))) {
+	if !IsRetryableTransportError(ctx, wrap(errors.New("http2: server sent GOAWAY"))) {
 		t.Error("HTTP/2 GOAWAY should be retryable")
 	}
-	if isRetryableTransportError(canceledCtx, wrap(io.EOF)) {
+	if IsRetryableTransportError(canceledCtx, wrap(io.EOF)) {
 		t.Error("canceled context must never be retryable")
 	}
-	if isRetryableTransportError(ctx, wrap(context.Canceled)) {
+	if IsRetryableTransportError(ctx, wrap(context.Canceled)) {
 		t.Error("context.Canceled must never be retryable")
 	}
-	if isRetryableTransportError(ctx, wrap(context.DeadlineExceeded)) {
+	if IsRetryableTransportError(ctx, wrap(context.DeadlineExceeded)) {
 		t.Error("context.DeadlineExceeded must never be retryable")
 	}
-	if isRetryableTransportError(ctx, wrap(x509.UnknownAuthorityError{})) {
-		t.Error("x509.UnknownAuthorityError must never be retryable")
+	for _, tlsErr := range []error{
+		&tls.CertificateVerificationError{Err: errors.New("verify failed")},
+		tls.RecordHeaderError{},
+		tls.AlertError(42),
+		x509.UnknownAuthorityError{},
+		x509.HostnameError{},
+		x509.CertificateInvalidError{},
+		x509.SystemRootsError{},
+		x509.ConstraintViolationError{},
+		x509.InsecureAlgorithmError(0),
+		x509.UnhandledCriticalExtension{},
+	} {
+		if !IsTLSOrCertError(wrap(tlsErr)) {
+			t.Errorf("IsTLSOrCertError(%T) = false, want true", tlsErr)
+		}
+		if IsRetryableTransportError(ctx, wrap(tlsErr)) {
+			t.Errorf("%T must never be retryable", tlsErr)
+		}
 	}
-	if isRetryableTransportError(ctx, wrap(tls.RecordHeaderError{})) {
-		t.Error("tls.RecordHeaderError must never be retryable")
-	}
-	if isRetryableTransportError(ctx, io.EOF) {
+	if IsRetryableTransportError(ctx, io.EOF) {
 		t.Error("non-transportError must not be classified as retryable transport error")
 	}
 }

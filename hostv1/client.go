@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	randv2 "math/rand/v2"
 	"mime"
 	"net"
@@ -298,28 +299,48 @@ func isRetryableStatus(status int) bool {
 	}
 }
 
-func isTLSOrCertError(err error) bool {
+// IsTLSOrCertError reports TLS handshake or X.509 certificate verification
+// errors that should not be retried or replayed.
+func IsTLSOrCertError(err error) bool {
+	if err == nil {
+		return false
+	}
 	var (
+		certVerify  *tls.CertificateVerificationError
+		recordHdr   tls.RecordHeaderError
+		alertErr    tls.AlertError
 		unknownAuth x509.UnknownAuthorityError
 		hostErr     x509.HostnameError
 		certInvalid x509.CertificateInvalidError
 		sysRoots    x509.SystemRootsError
-		recordHdr   tls.RecordHeaderError
-		alertErr    tls.AlertError
+		constraint  x509.ConstraintViolationError
+		insecureAlg x509.InsecureAlgorithmError
+		unhandled   x509.UnhandledCriticalExtension
 	)
-	return errors.As(err, &unknownAuth) || errors.As(err, &hostErr) ||
-		errors.As(err, &certInvalid) || errors.As(err, &sysRoots) ||
-		errors.As(err, &recordHdr) || errors.As(err, &alertErr)
+	return errors.As(err, &certVerify) ||
+		errors.As(err, &recordHdr) ||
+		errors.As(err, &alertErr) ||
+		errors.As(err, &unknownAuth) ||
+		errors.As(err, &hostErr) ||
+		errors.As(err, &certInvalid) ||
+		errors.As(err, &sysRoots) ||
+		errors.As(err, &constraint) ||
+		errors.As(err, &insecureAlg) ||
+		errors.As(err, &unhandled)
 }
 
-func isRetryableTransportError(ctx context.Context, err error) bool {
+// IsRetryableTransportError reports whether err is a transient network/transport
+// error safe to retry for reads and idempotency-keyed mutations. It always
+// returns false on context cancellation/deadline, TLS/X.509 verification errors,
+// and non-transport errors.
+func IsRetryableTransportError(ctx context.Context, err error) bool {
 	if err == nil || ctx.Err() != nil {
 		return false
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	if !IsTransportError(err) || isTLSOrCertError(err) {
+	if !IsTransportError(err) || IsTLSOrCertError(err) {
 		return false
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
@@ -364,6 +385,12 @@ func isRetryableTransportError(ctx context.Context, err error) bool {
 	return false
 }
 
+// MaxRetryAfter returns the effective upper bound on Retry-After waits
+// enforced by this client (Options.MaxRetryAfter, or 30s by default).
+func (c *Client) MaxRetryAfter() time.Duration {
+	return c.maxRetryAfter()
+}
+
 func (c *Client) maxRetryAfter() time.Duration {
 	if c.options.MaxRetryAfter > 0 {
 		return c.options.MaxRetryAfter
@@ -406,7 +433,10 @@ func (c *Client) backoffDelay(attempt int) time.Duration {
 	if capDelay <= 0 {
 		return 0
 	}
-	// Full jitter: uniform in [0, capDelay].
+	// Full jitter: uniform in [0, capDelay], guarding against int64 overflow.
+	if capDelay == time.Duration(math.MaxInt64) {
+		return time.Duration(randv2.Int64N(math.MaxInt64))
+	}
 	return time.Duration(randv2.Int64N(int64(capDelay) + 1))
 }
 
@@ -457,7 +487,7 @@ func (c *Client) doWithRetry(ctx context.Context, req request, target string, ne
 		}
 		r, err := c.do(ctx, req, target)
 		if err != nil {
-			if c.options.MaxRetries > 0 && isRetryableRequest(req) && isRetryableTransportError(ctx, err) {
+			if c.options.MaxRetries > 0 && isRetryableRequest(req) && IsRetryableTransportError(ctx, err) {
 				if attempt >= c.options.MaxRetries {
 					return response{}, &retriesExhaustedError{cause: err}
 				}

@@ -360,52 +360,103 @@ func TestUncertainOutcomeReplayForUpdateBillingAndDelete(t *testing.T) {
 	})
 
 	t.Run("DeleteResource uncertain-outcome replay handles 200 Operation, 404 NotFound, and 410 Gone cleanly", func(t *testing.T) {
+		rawResponse := func(status int, contentType, body string) *http.Response {
+			return &http.Response{
+				StatusCode:    status,
+				Header:        http.Header{"Content-Type": {contentType}},
+				Body:          io.NopCloser(strings.NewReader(body)),
+				ContentLength: int64(len(body)),
+			}
+		}
 		for _, tc := range []struct {
-			name         string
-			resourceType string
-			firstErr     error
-			firstStatus  int
-			replayStatus int
-			replayKind   hostv1.ProblemType
-			wantErr      bool
+			name            string
+			resourceType    string
+			firstErr        error
+			firstStatus     int
+			replayStatus    int
+			replayKind      hostv1.ProblemType
+			replayRawType   string
+			replayRawBody   string
+			wantErr         bool
+			wantStateKept   bool
+			wantDeleteCount int
 		}{
 			{
-				name:         "typed post-commit 500 replays stored 200 Operation",
-				resourceType: "demo_app_service",
-				firstStatus:  500,
+				name:            "typed post-commit 500 replays stored 200 Operation",
+				resourceType:    "demo_app_service",
+				firstStatus:     500,
+				wantDeleteCount: 2,
 			},
 			{
-				name:         "typed post-commit 500 followed by 404 ProblemNotFound",
-				resourceType: "demo_app_service",
-				firstStatus:  500,
-				replayStatus: 404,
-				replayKind:   hostv1.ProblemNotFound,
+				name:            "typed post-commit 500 followed by 404 ProblemNotFound",
+				resourceType:    "demo_app_service",
+				firstStatus:     500,
+				replayStatus:    404,
+				replayKind:      hostv1.ProblemNotFound,
+				wantDeleteCount: 2,
 			},
 			{
-				name:         "generic post-commit 500 followed by untyped 404",
-				resourceType: "demo_resource",
-				firstStatus:  500,
-				replayStatus: 404,
+				name:            "generic post-commit 500 followed by about:blank 404 problem",
+				resourceType:    "demo_resource",
+				firstStatus:     500,
+				replayStatus:    404,
+				wantDeleteCount: 2,
 			},
 			{
-				name:         "typed post-commit transport error followed by 410 Gone",
-				resourceType: "demo_app_service",
-				firstErr:     errors.New("simulated uncertain delete transport drop"),
-				replayStatus: 410,
+				name:            "typed post-commit transport error followed by about:blank 410 Gone problem",
+				resourceType:    "demo_app_service",
+				firstErr:        errors.New("simulated uncertain delete transport drop"),
+				replayStatus:    410,
+				wantDeleteCount: 2,
 			},
 			{
-				name:         "generic post-commit EOF retried by client followed by 410 Gone",
-				resourceType: "demo_resource",
-				firstErr:     io.ErrUnexpectedEOF,
-				replayStatus: 410,
+				name:            "generic post-commit EOF retried by client followed by about:blank 410 Gone problem",
+				resourceType:    "demo_resource",
+				firstErr:        io.ErrUnexpectedEOF,
+				replayStatus:    410,
+				wantDeleteCount: 2,
 			},
 			{
-				name:         "typed post-commit 500 followed by 412 GenerationMismatch fails loudly",
-				resourceType: "demo_app_service",
-				firstStatus:  500,
-				replayStatus: 412,
-				replayKind:   hostv1.ProblemGenerationMismatch,
-				wantErr:      true,
+				name:            "raw proxy HTML 404 on replay returns error and keeps state",
+				resourceType:    "demo_app_service",
+				firstStatus:     500,
+				replayStatus:    404,
+				replayRawType:   "text/html",
+				replayRawBody:   "<html><body>404 Not Found (nginx)</body></html>",
+				wantErr:         true,
+				wantStateKept:   true,
+				wantDeleteCount: 2,
+			},
+			{
+				name:            "raw proxy text/plain 410 on replay returns error and keeps state",
+				resourceType:    "demo_resource",
+				firstStatus:     500,
+				replayStatus:    410,
+				replayRawType:   "text/plain",
+				replayRawBody:   "Gone",
+				wantErr:         true,
+				wantStateKept:   true,
+				wantDeleteCount: 2,
+			},
+			{
+				name:            "raw proxy text/plain 410 on initial delete returns error and keeps state",
+				resourceType:    "demo_app_service",
+				firstStatus:     410,
+				replayRawType:   "text/plain",
+				replayRawBody:   "Gone",
+				wantErr:         true,
+				wantStateKept:   true,
+				wantDeleteCount: 1,
+			},
+			{
+				name:            "typed post-commit 500 followed by 412 GenerationMismatch fails loudly",
+				resourceType:    "demo_app_service",
+				firstStatus:     500,
+				replayStatus:    412,
+				replayKind:      hostv1.ProblemGenerationMismatch,
+				wantErr:         true,
+				wantStateKept:   true,
+				wantDeleteCount: 2,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -435,6 +486,9 @@ func TestUncertainOutcomeReplayForUpdateBillingAndDelete(t *testing.T) {
 					if r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/resources/"+uid) {
 						delSeen++
 						if delSeen == 1 {
+							if tc.firstStatus == 410 && tc.replayRawType != "" {
+								return rawResponse(410, tc.replayRawType, tc.replayRawBody), nil, true
+							}
 							// Let delete commit on FakeHost, then drop or return 500.
 							realResp, err := ft.base.RoundTrip(r)
 							if err == nil {
@@ -447,6 +501,9 @@ func TestUncertainOutcomeReplayForUpdateBillingAndDelete(t *testing.T) {
 							return problemHTTPResponse(tc.firstStatus, "", ""), nil, true
 						}
 						if delSeen == 2 && tc.replayStatus != 0 {
+							if tc.replayRawType != "" {
+								return rawResponse(tc.replayStatus, tc.replayRawType, tc.replayRawBody), nil, true
+							}
 							return problemHTTPResponse(tc.replayStatus, tc.replayKind, ""), nil, true
 						}
 					}
@@ -460,11 +517,14 @@ func TestUncertainOutcomeReplayForUpdateBillingAndDelete(t *testing.T) {
 				if !tc.wantErr && !newSt.IsNull() {
 					t.Fatalf("expected deleted resource state to be null, got %s", newSt)
 				}
-				dels := ft.matching(http.MethodDelete, "/resources/"+uid)
-				if len(dels) != 2 {
-					t.Fatalf("expected 2 DELETE attempts (initial + replay), got %d", len(dels))
+				if tc.wantStateKept && (newSt.IsNull() || stateString(t, newSt, "id") != uid) {
+					t.Fatalf("expected live resource state (id=%q) to be preserved on error, got %s", uid, newSt)
 				}
-				if dels[0].key == "" || dels[0].key != dels[1].key || dels[0].gen != "1" || dels[1].gen != "1" {
+				dels := ft.matching(http.MethodDelete, "/resources/"+uid)
+				if len(dels) != tc.wantDeleteCount {
+					t.Fatalf("expected %d DELETE attempts, got %d", tc.wantDeleteCount, len(dels))
+				}
+				if len(dels) >= 2 && (dels[0].key == "" || dels[0].key != dels[1].key || dels[0].gen != "1" || dels[1].gen != "1") {
 					t.Fatalf("DELETE replay did not reuse exact key & generation: %+v", dels)
 				}
 			})
