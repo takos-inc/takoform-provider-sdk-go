@@ -1,0 +1,14 @@
+{
+  "name": "takoform-provider-sdk-go",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "fmt": "gofmt -w .",
+    "fmt:check": "unformatted=\"$(gofmt -l .)\" && if [ -n \"$unformatted\" ]; then printf 'Files need gofmt:\\n%s\\n' \"$unformatted\" >&2; exit 1; fi",
+    "vet": "go vet ./...",
+    "check:hostv1-deps": "deps=\"$(go list -f '{{range .Deps}}{{.}}{{\"\\n\"}}{{end}}' ./hostv1 | grep -E '\\.' | grep -v '^github\\.com/takos-inc/takoform-provider-sdk-go/' | grep -v '^vendor/' | grep -v '^crypto/' || true)\" && if [ -n \"$deps\" ]; then printf 'Unexpected external dependencies in hostv1:\\n%s\\n' \"$deps\" >&2; exit 1; fi",
+    "build": "go build ./...",
+    "test": "go test -race -count=1 ./...",
+    "check": "bun run fmt:check && bun run vet && bun run check:hostv1-deps && bun run build && bun run test"
+  }
+}

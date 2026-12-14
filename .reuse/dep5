@@ -1,0 +1,7 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: takoform-provider-sdk-go
+Source: https://github.com/takos-inc/takoform-provider-sdk-go
+
+Files: *
+Copyright: 2026 Takos Inc.
+License: MIT
