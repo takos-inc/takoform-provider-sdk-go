@@ -1,6 +1,7 @@
 package tfprovider_test
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -638,5 +639,161 @@ func TestSettlementFreeVsPaidOfferingsAndBillingUpdate(t *testing.T) {
 	}
 	if stateString(t, paidSt2, "id") != stateString(t, paidSt, "id") || stateString(t, paidSt2, "allowance_id") != "allow-custom-2" || stateInt64(t, paidSt2, "generation") != 2 {
 		t.Fatalf("billing update did not apply in place: id=%q allowance=%q gen=%d", stateString(t, paidSt2, "id"), stateString(t, paidSt2, "allowance_id"), stateInt64(t, paidSt2, "generation"))
+	}
+}
+
+func TestTypedResourceEmptyPrivateInputsClearOnShrink(t *testing.T) {
+	host := newTestFakeHost(t)
+	h := newProto6Harness(t, testProviderSpec(), host.HTTPClient(), map[string]tftypes.Value{
+		"endpoint":                tftypes.NewValue(tftypes.String, host.URL()),
+		"allow_insecure_loopback": tftypes.NewValue(tftypes.Bool, true),
+	})
+
+	lastMutationBody := func(method, path string) map[string]json.RawMessage {
+		t.Helper()
+		reqs := host.Requests()
+		for i := len(reqs) - 1; i >= 0; i-- {
+			if reqs[i].Method == method && reqs[i].Path == "/api"+path {
+				var body map[string]json.RawMessage
+				if err := json.Unmarshal([]byte(reqs[i].Body), &body); err != nil {
+					t.Fatalf("unmarshal %s %s body: %v", method, path, err)
+				}
+				return body
+			}
+		}
+		t.Fatalf("no %s %s request recorded", method, path)
+		return nil
+	}
+
+	// 1. Create with 0 required keys -> POST must omit privateInputs.
+	cfgZero1 := map[string]tftypes.Value{
+		"name": tftypes.NewValue(tftypes.String, "svc-clear"),
+		"spec": appServiceSpecValue(t, h, map[string]tftypes.Value{
+			"image": tftypes.NewValue(tftypes.String, "ghcr.io/example/api@sha256:1"),
+		}),
+	}
+	p0, plan0 := h.planResource("demo_app_service", tftypes.Value{}, cfgZero1)
+	if hasErrorDiag(p0.Diagnostics) {
+		t.Fatalf("create 0-key plan failed: %s", formatDiags(p0.Diagnostics))
+	}
+	a0, st0 := h.applyResource("demo_app_service", tftypes.Value{}, plan0, cfgZero1)
+	if hasErrorDiag(a0.Diagnostics) {
+		t.Fatalf("create 0-key apply failed: %s", formatDiags(a0.Diagnostics))
+	}
+	uid := stateString(t, st0, "id")
+	if _, hasPI := lastMutationBody(http.MethodPost, "/resources")["privateInputs"]; hasPI {
+		t.Fatal("POST /resources must omit privateInputs when creating with 0 required keys")
+	}
+	if len(host.PrivateInputsHistory(uid)) != 0 {
+		t.Fatalf("expected 0 privateInputs deliveries after 0-key create, got %d", len(host.PrivateInputsHistory(uid)))
+	}
+
+	// 2. Update 0 -> 0 required keys -> PUT must omit privateInputs.
+	cfgZero2 := map[string]tftypes.Value{
+		"name": tftypes.NewValue(tftypes.String, "svc-clear"),
+		"spec": appServiceSpecValue(t, h, map[string]tftypes.Value{
+			"image": tftypes.NewValue(tftypes.String, "ghcr.io/example/api@sha256:2"),
+		}),
+	}
+	p00, plan00 := h.planResource("demo_app_service", st0, cfgZero2)
+	if hasErrorDiag(p00.Diagnostics) {
+		t.Fatalf("update 0->0 plan failed: %s", formatDiags(p00.Diagnostics))
+	}
+	a00, st1 := h.applyResource("demo_app_service", st0, plan00, cfgZero2)
+	if hasErrorDiag(a00.Diagnostics) {
+		t.Fatalf("update 0->0 apply failed: %s", formatDiags(a00.Diagnostics))
+	}
+	if _, hasPI := lastMutationBody(http.MethodPut, "/resources/"+uid)["privateInputs"]; hasPI {
+		t.Fatal("PUT must omit privateInputs on 0->0 required keys update")
+	}
+	if len(host.PrivateInputsHistory(uid)) != 0 {
+		t.Fatalf("expected 0 privateInputs deliveries after 0->0 update, got %d", len(host.PrivateInputsHistory(uid)))
+	}
+
+	// 3. Update 0 -> ["A"] -> PUT delivers {"A": "val-a"}.
+	cfgWithA := map[string]tftypes.Value{
+		"name": tftypes.NewValue(tftypes.String, "svc-clear"),
+		"spec": appServiceSpecValue(t, h, map[string]tftypes.Value{
+			"image":                   tftypes.NewValue(tftypes.String, "ghcr.io/example/api@sha256:2"),
+			"required_sensitive_vars": stringSetValue("A"),
+		}),
+		"private_inputs_wo":         stringMapValue(map[string]any{"A": "secret-val-a"}),
+		"private_inputs_wo_version": tftypes.NewValue(tftypes.String, "v1"),
+	}
+	pAdd, planAdd := h.planResource("demo_app_service", st1, cfgWithA)
+	if hasErrorDiag(pAdd.Diagnostics) {
+		t.Fatalf("update 0->[A] plan failed: %s", formatDiags(pAdd.Diagnostics))
+	}
+	aAdd, st2 := h.applyResource("demo_app_service", st1, planAdd, cfgWithA)
+	if hasErrorDiag(aAdd.Diagnostics) {
+		t.Fatalf("update 0->[A] apply failed: %s", formatDiags(aAdd.Diagnostics))
+	}
+	got, ok := host.LastPrivateInputs(uid)
+	if !ok || got["A"] != "secret-val-a" || len(host.PrivateInputsHistory(uid)) != 1 {
+		t.Fatalf("expected privateInputs {A: secret-val-a}, got %+v (ok=%v hist=%d)", got, ok, len(host.PrivateInputsHistory(uid)))
+	}
+
+	// 4. Shrinking ["A"] -> [] while keeping private_inputs_wo / version set MUST still fail closed.
+	cfgShrinkBad := map[string]tftypes.Value{
+		"name": tftypes.NewValue(tftypes.String, "svc-clear"),
+		"spec": appServiceSpecValue(t, h, map[string]tftypes.Value{
+			"image": tftypes.NewValue(tftypes.String, "ghcr.io/example/api@sha256:2"),
+		}),
+		"private_inputs_wo":         stringMapValue(map[string]any{}),
+		"private_inputs_wo_version": tftypes.NewValue(tftypes.String, "v2"),
+	}
+	pBad, _ := h.planResource("demo_app_service", st2, cfgShrinkBad)
+	if !hasErrorDiag(pBad.Diagnostics) {
+		t.Fatal("expected Plan error when shrinking to 0 keys with non-null private_inputs_wo / version")
+	}
+
+	// 5. Shrinking ["A"] -> [] with null private_inputs_wo / version -> PUT MUST send explicit "privateInputs": {}!
+	cfgShrinkOK := map[string]tftypes.Value{
+		"name": tftypes.NewValue(tftypes.String, "svc-clear"),
+		"spec": appServiceSpecValue(t, h, map[string]tftypes.Value{
+			"image": tftypes.NewValue(tftypes.String, "ghcr.io/example/api@sha256:2"),
+		}),
+	}
+	pShrink, planShrink := h.planResource("demo_app_service", st2, cfgShrinkOK)
+	if hasErrorDiag(pShrink.Diagnostics) || len(pShrink.RequiresReplace) != 0 {
+		t.Fatalf("update [A]->[] plan failed: diags=%s replace=%v", formatDiags(pShrink.Diagnostics), pShrink.RequiresReplace)
+	}
+	aShrink, st3 := h.applyResource("demo_app_service", st2, planShrink, cfgShrinkOK)
+	if hasErrorDiag(aShrink.Diagnostics) {
+		t.Fatalf("update [A]->[] apply failed: %s", formatDiags(aShrink.Diagnostics))
+	}
+	putBody := lastMutationBody(http.MethodPut, "/resources/"+uid)
+	rawPI, hasPI := putBody["privateInputs"]
+	if !hasPI || string(rawPI) != "{}" {
+		t.Fatalf("PUT on [A]->[] shrink must serialize explicit \"privateInputs\":{}, got present=%v raw=%q", hasPI, string(rawPI))
+	}
+	cleared, ok := host.LastPrivateInputs(uid)
+	if !ok || len(cleared) != 0 || len(host.PrivateInputsHistory(uid)) != 2 {
+		t.Fatalf("Host did not receive empty privateInputs clear: last=%+v ok=%v hist=%d", cleared, ok, len(host.PrivateInputsHistory(uid)))
+	}
+	if !stateField(t, st3, "private_inputs_wo_version").IsNull() {
+		t.Fatalf("expected private_inputs_wo_version to be null after shrink, got %v", stateField(t, st3, "private_inputs_wo_version"))
+	}
+
+	// 6. Subsequent 0 -> 0 update after clearing -> PUT omits privateInputs again.
+	cfgAfterClear := map[string]tftypes.Value{
+		"name": tftypes.NewValue(tftypes.String, "svc-clear"),
+		"spec": appServiceSpecValue(t, h, map[string]tftypes.Value{
+			"image": tftypes.NewValue(tftypes.String, "ghcr.io/example/api@sha256:3"),
+		}),
+	}
+	pPost, planPost := h.planResource("demo_app_service", st3, cfgAfterClear)
+	if hasErrorDiag(pPost.Diagnostics) {
+		t.Fatalf("post-clear 0->0 plan failed: %s", formatDiags(pPost.Diagnostics))
+	}
+	aPost, _ := h.applyResource("demo_app_service", st3, planPost, cfgAfterClear)
+	if hasErrorDiag(aPost.Diagnostics) {
+		t.Fatalf("post-clear 0->0 apply failed: %s", formatDiags(aPost.Diagnostics))
+	}
+	if _, hasPI := lastMutationBody(http.MethodPut, "/resources/"+uid)["privateInputs"]; hasPI {
+		t.Fatal("PUT after already-cleared 0->0 update must omit privateInputs")
+	}
+	if len(host.PrivateInputsHistory(uid)) != 2 {
+		t.Fatalf("expected 2 total privateInputs deliveries, got %d", len(host.PrivateInputsHistory(uid)))
 	}
 }

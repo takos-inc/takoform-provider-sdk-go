@@ -538,6 +538,30 @@ func (r *typedResource) resolvePrivateInputsForApply(
 			if !planVer.IsNull() || cfgWO.present {
 				return nil, errors.New("private_inputs_wo and private_inputs_wo_version cannot be set when spec declares no required private input keys")
 			}
+			// Per takoform/spec/v1/http.md §8, omitting privateInputs on PUT retains
+			// prior secrets while an explicit empty object clears them. When an update
+			// shrinks required keys from non-empty to empty, emit "privateInputs": {}.
+			if !create && priorSpec != nil {
+				priorKeys, err := policy.RequiredKeys(priorSpec)
+				if err != nil {
+					return nil, err
+				}
+				if len(priorKeys) > 0 {
+					if !r.data.discovery.PrivateInputs {
+						return nil, errors.New("the Host does not advertise private input support")
+					}
+					if !support.PrivateInputs {
+						return nil, fmt.Errorf("Form %s does not advertise private inputs", r.form.FormURL())
+					}
+					empty := map[string]string{}
+					if policy.Validate != nil {
+						if err := policy.Validate(spec, empty); err != nil {
+							return nil, err
+						}
+					}
+					return &empty, nil
+				}
+			}
 			return nil, nil
 		}
 	}
